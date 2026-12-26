@@ -5,6 +5,7 @@ Provides slot hold creation, listing, details, cancellation, and owner facility 
 from typing import Any, Dict, List, Optional
 import uuid
 from fastapi import APIRouter, Depends, Query, status
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -14,6 +15,7 @@ from app.api.deps import (
     require_role,
     require_roles,
 )
+from app.core.exceptions import ConflictException
 from app.models.enums import BookingStatus, UserRole
 from app.models.facility import Facility
 from app.models.user import User
@@ -41,8 +43,13 @@ async def create_booking_hold(
     Creates a temporary booking hold for a customer.
     Enforces authoritative idempotency registry and PostgreSQL GiST exclusion constraint.
     """
-    booking = await booking_service.create_booking_hold(db, current_user.id, data)
-    return BookingResponse.from_orm_booking(booking)
+    booking_or_replay = await booking_service.create_booking_hold(db, current_user.id, data)
+    if isinstance(booking_or_replay, booking_service.ArchivedBookingReplay):
+        try:
+            return BookingResponse.model_validate(booking_or_replay.payload)
+        except ValidationError as exc:
+            raise ConflictException("Archived idempotency replay payload is invalid.") from exc
+    return BookingResponse.from_orm_booking(booking_or_replay)
 
 
 @router.get(

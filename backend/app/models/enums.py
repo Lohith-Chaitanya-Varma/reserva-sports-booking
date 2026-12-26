@@ -20,3 +20,23 @@ class IdempotencyStatus(str, Enum):
     ACTIVE = "active"
     ARCHIVED = "archived"
 
+
+class PaymentStatus(str, Enum):
+    PENDING = "pending"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    DISPUTED = "disputed"
+    REFUND_REQUIRED = "refund_required"
+    REFUNDED = "refunded"
+
+
+class WebhookEventStatus(str, Enum):
+    RECEIVED = "received"
+    CLAIMED = "claimed"
+    PROCESSING = "processing"
+    PROCESSED = "processed"
+    FAILED_RETRYABLE = "failed_retryable"
+    UNRESOLVED = "unresolved"
+    DEAD_LETTER = "dead_letter"
+    INVALID_PAYLOAD = "invalid_payload"
+

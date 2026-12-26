@@ -126,6 +126,30 @@ async def list_facilities(
     return items, total
 
 
+async def list_owner_facilities(
+    db: AsyncSession,
+    owner_id: uuid.UUID,
+    is_active: Optional[bool] = None,
+    page: int = 1,
+    limit: int = 20,
+) -> Tuple[List[Facility], int]:
+    """Lists all facilities owned by a specific owner, including inactive ones."""
+    query = select(Facility).where(Facility.owner_id == owner_id)
+    count_query = select(func.count(Facility.id)).where(Facility.owner_id == owner_id)
+
+    if is_active is not None:
+        query = query.where(Facility.is_active == is_active)
+        count_query = count_query.where(Facility.is_active == is_active)
+
+    total = (await db.execute(count_query)).scalar_one()
+
+    offset = (page - 1) * limit
+    query = query.order_by(Facility.created_at.desc()).offset(offset).limit(limit)
+    items = list((await db.execute(query)).scalars().all())
+
+    return items, total
+
+
 async def get_facility(db: AsyncSession, facility_id: uuid.UUID) -> Facility:
     """Fetches an active facility by its ID, raising 404 if not found or inactive."""
     stmt = select(Facility).where(Facility.id == facility_id, Facility.is_active == True)  # noqa: E712
@@ -140,11 +164,31 @@ async def update_facility(
     facility: Facility,
     data: FacilityUpdate,
 ) -> Facility:
-    """Applies partial updates to a facility."""
+    """
+    Applies partial updates to a facility.
+    Deactivating via PATCH cascades to child resources; reactivating does not auto-reactivate children.
+    """
     update_data = data.model_dump(exclude_unset=True)
+    deactivating = update_data.get("is_active") is False
+
     for field, val in update_data.items():
         setattr(facility, field, val)
 
+    if deactivating:
+        await db.execute(
+            update(Resource)
+            .where(Resource.facility_id == facility.id)
+            .values(is_active=False)
+        )
+
+    await db.commit()
+    await db.refresh(facility)
+    return facility
+
+
+async def reactivate_facility(db: AsyncSession, facility: Facility) -> Facility:
+    """Reactivates a deactivated facility without automatically reactivating child resources."""
+    facility.is_active = True
     await db.commit()
     await db.refresh(facility)
     return facility
@@ -188,7 +232,7 @@ async def list_resources(
     db: AsyncSession,
     facility_id: uuid.UUID,
 ) -> List[Resource]:
-    """Lists all active resources belonging to a facility."""
+    """Lists all active resources belonging to an active facility."""
     # Ensure parent facility exists and is active
     await get_facility(db, facility_id)
 
@@ -200,17 +244,34 @@ async def list_resources(
     return list((await db.execute(stmt)).scalars().all())
 
 
+async def list_resources_for_owner(
+    db: AsyncSession,
+    facility_id: uuid.UUID,
+    is_active: Optional[bool] = None,
+) -> List[Resource]:
+    """Lists resources under an owned facility, including inactive resources by default."""
+    stmt = select(Resource).where(Resource.facility_id == facility_id)
+    if is_active is not None:
+        stmt = stmt.where(Resource.is_active == is_active)
+    stmt = stmt.order_by(Resource.name.asc())
+    return list((await db.execute(stmt)).scalars().all())
+
+
 async def get_resource(
     db: AsyncSession,
     facility_id: uuid.UUID,
     resource_id: uuid.UUID,
+    *,
+    include_inactive: bool = False,
 ) -> Resource:
     """Fetches a specific resource under a facility."""
     stmt = select(Resource).where(
         Resource.id == resource_id,
         Resource.facility_id == facility_id,
-        Resource.is_active == True,  # noqa: E712
     )
+    if not include_inactive:
+        stmt = stmt.where(Resource.is_active == True)  # noqa: E712
+
     resource = (await db.execute(stmt)).scalar_one_or_none()
     if not resource:
         raise EntityNotFoundException("Resource", resource_id)
@@ -232,6 +293,17 @@ async def update_resource(
     return resource
 
 
+async def reactivate_resource(
+    db: AsyncSession,
+    resource: Resource,
+) -> Resource:
+    """Reactivates a deactivated resource by setting is_active = True."""
+    resource.is_active = True
+    await db.commit()
+    await db.refresh(resource)
+    return resource
+
+
 async def soft_delete_resource(
     db: AsyncSession,
     resource: Resource,
@@ -245,19 +317,26 @@ async def soft_delete_resource(
 # Operating Hours Service Functions
 # ==============================================================================
 
-async def get_operating_hours(
+async def get_operating_hours_for_owner(
     db: AsyncSession,
     facility_id: uuid.UUID,
 ) -> List[OperatingHours]:
-    """Fetches the 7-day operating schedule for a facility."""
-    await get_facility(db, facility_id)
-
+    """Fetches the 7-day operating schedule for an owned facility regardless of active status."""
     stmt = (
         select(OperatingHours)
         .where(OperatingHours.facility_id == facility_id)
         .order_by(OperatingHours.day_of_week.asc())
     )
     return list((await db.execute(stmt)).scalars().all())
+
+
+async def get_operating_hours(
+    db: AsyncSession,
+    facility_id: uuid.UUID,
+) -> List[OperatingHours]:
+    """Fetches the 7-day operating schedule for an active facility."""
+    await get_facility(db, facility_id)
+    return await get_operating_hours_for_owner(db, facility_id)
 
 
 async def set_operating_hours(
@@ -281,12 +360,25 @@ async def set_operating_hours(
     db.add_all(new_entries)
     await db.commit()
 
-    return await get_operating_hours(db, facility_id)
+    return await get_operating_hours_for_owner(db, facility_id)
 
 
 # ==============================================================================
 # Blackout Dates Service Functions
 # ==============================================================================
+
+async def list_blackout_dates_for_owner(
+    db: AsyncSession,
+    facility_id: uuid.UUID,
+) -> List[BlackoutDate]:
+    """Lists blackout dates for an owned facility regardless of active status."""
+    stmt = (
+        select(BlackoutDate)
+        .where(BlackoutDate.facility_id == facility_id)
+        .order_by(BlackoutDate.date.asc())
+    )
+    return list((await db.execute(stmt)).scalars().all())
+
 
 async def list_blackout_dates(
     db: AsyncSession,
@@ -294,13 +386,7 @@ async def list_blackout_dates(
 ) -> List[BlackoutDate]:
     """Lists blackout dates for an active facility."""
     await get_facility(db, facility_id)
-
-    stmt = (
-        select(BlackoutDate)
-        .where(BlackoutDate.facility_id == facility_id)
-        .order_by(BlackoutDate.date.asc())
-    )
-    return list((await db.execute(stmt)).scalars().all())
+    return await list_blackout_dates_for_owner(db, facility_id)
 
 
 async def create_blackout_date(

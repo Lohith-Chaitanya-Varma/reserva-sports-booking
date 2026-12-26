@@ -6,8 +6,8 @@ import pytest
 from datetime import time
 from pydantic import ValidationError
 from app.services.facility_service import generate_facility_slug
-from app.schemas.facility import FacilityCreate
-from app.schemas.resource import ResourceCreate
+from app.schemas.facility import FacilityCreate, FacilityUpdate
+from app.schemas.resource import ResourceCreate, ResourceUpdate
 from app.schemas.operating_hours import OperatingHoursEntry, OperatingHoursUpdate
 
 
@@ -227,4 +227,24 @@ class TestResourceValidation:
     def test_slot_duration_must_be_positive(self):
         with pytest.raises(ValidationError):
             ResourceCreate(name="Court 1", sport_type="badminton", slot_duration_minutes=0)
+
+
+class TestActivationUpdateValidation:
+    def test_facility_update_is_active_accepts_bool_and_rejects_null(self):
+        assert FacilityUpdate(is_active=True).is_active is True
+        assert FacilityUpdate(is_active=False).is_active is False
+        assert FacilityUpdate(name="Renamed").is_active is None
+
+        with pytest.raises(ValidationError) as exc:
+            FacilityUpdate(is_active=None)
+        assert "is_active cannot be null" in str(exc.value)
+
+    def test_resource_update_is_active_accepts_bool_and_rejects_null(self):
+        assert ResourceUpdate(is_active=True).is_active is True
+        assert ResourceUpdate(is_active=False).is_active is False
+        assert ResourceUpdate(name="Renamed").is_active is None
+
+        with pytest.raises(ValidationError) as exc:
+            ResourceUpdate(is_active=None)
+        assert "is_active cannot be null" in str(exc.value)
 

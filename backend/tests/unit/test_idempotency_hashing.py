@@ -117,3 +117,77 @@ def test_pydantic_schema_validation_and_normalization():
             idempotency_key="test-key-3",
         )
 
+
+def test_seconds_precision_produces_distinct_hashes():
+    cid = uuid.uuid4()
+    rid = uuid.uuid4()
+    base_start = datetime(2025, 6, 15, 10, 0, 0, tzinfo=timezone.utc)
+    base_end = datetime(2025, 6, 15, 11, 0, 0, tzinfo=timezone.utc)
+
+    diff_start_sec = datetime(2025, 6, 15, 10, 0, 1, tzinfo=timezone.utc)
+    diff_end_sec = datetime(2025, 6, 15, 11, 0, 1, tzinfo=timezone.utc)
+
+    h_base = compute_canonical_request_hash(cid, rid, base_start, base_end, "sec")
+    h_start_sec = compute_canonical_request_hash(cid, rid, diff_start_sec, base_end, "sec")
+    h_end_sec = compute_canonical_request_hash(cid, rid, base_start, diff_end_sec, "sec")
+    h_both_sec = compute_canonical_request_hash(cid, rid, diff_start_sec, diff_end_sec, "sec")
+
+    assert len({h_base, h_start_sec, h_end_sec, h_both_sec}) == 4
+
+
+def test_microseconds_precision_produces_distinct_hashes():
+    cid = uuid.uuid4()
+    rid = uuid.uuid4()
+    base_start = datetime(2025, 6, 15, 10, 0, 0, 0, tzinfo=timezone.utc)
+    base_end = datetime(2025, 6, 15, 11, 0, 0, 0, tzinfo=timezone.utc)
+
+    diff_start_us = datetime(2025, 6, 15, 10, 0, 0, 1, tzinfo=timezone.utc)
+    diff_end_us = datetime(2025, 6, 15, 11, 0, 0, 1, tzinfo=timezone.utc)
+    diff_start_frac = datetime(2025, 6, 15, 10, 0, 0, 123456, tzinfo=timezone.utc)
+
+    h_base = compute_canonical_request_hash(cid, rid, base_start, base_end, "us")
+    h_start_1us = compute_canonical_request_hash(cid, rid, diff_start_us, base_end, "us")
+    h_end_1us = compute_canonical_request_hash(cid, rid, base_start, diff_end_us, "us")
+    h_frac_us = compute_canonical_request_hash(cid, rid, diff_start_frac, base_end, "us")
+
+    assert len({h_base, h_start_1us, h_end_1us, h_frac_us}) == 4
+    # Identical sub-second inputs remain deterministic
+    assert h_frac_us == compute_canonical_request_hash(cid, rid, diff_start_frac, base_end, "us")
+
+
+def test_equivalent_instants_with_microseconds_across_offsets_match():
+    cid = uuid.uuid4()
+    rid = uuid.uuid4()
+    start_utc = datetime(2025, 6, 15, 10, 15, 25, 123456, tzinfo=timezone.utc)
+    end_utc = datetime(2025, 6, 15, 11, 15, 25, 654321, tzinfo=timezone.utc)
+
+    ist = ZoneInfo("Asia/Kolkata")  # +05:30
+    ny = ZoneInfo("America/New_York")  # -04:00 in June (EDT)
+    fixed_plus_2 = timezone(timedelta(hours=2))
+
+    h_utc = compute_canonical_request_hash(cid, rid, start_utc, end_utc, "tz-test")
+    h_ist = compute_canonical_request_hash(
+        cid, rid, start_utc.astimezone(ist), end_utc.astimezone(ist), "tz-test"
+    )
+    h_ny = compute_canonical_request_hash(
+        cid, rid, start_utc.astimezone(ny), end_utc.astimezone(ny), "tz-test"
+    )
+    h_fixed = compute_canonical_request_hash(
+        cid, rid, start_utc.astimezone(fixed_plus_2), end_utc.astimezone(fixed_plus_2), "tz-test"
+    )
+    assert h_utc == h_ist == h_ny == h_fixed
+
+    # Verify BookingCreateRequest preserves seconds and microseconds through UTC normalization
+    req_ny = BookingCreateRequest(
+        resource_id=rid,
+        start_time=start_utc.astimezone(ny),
+        end_time=end_utc.astimezone(ny),
+        idempotency_key="key-subsec-tz",
+        notes="tz-test",
+    )
+    assert req_ny.start_time.second == 25
+    assert req_ny.start_time.microsecond == 123456
+    assert req_ny.end_time.second == 25
+    assert req_ny.end_time.microsecond == 654321
+    assert compute_canonical_request_hash(cid, req_ny.resource_id, req_ny.start_time, req_ny.end_time, req_ny.notes) == h_utc
+

@@ -32,10 +32,10 @@ async def sweep_expired_holds(db: AsyncSession) -> int:
     stmt = (
         update(Booking)
         .where(
-            Booking.status == BookingStatus.PENDING_HOLD,
-            Booking.expires_at < func.now(),
+            Booking.status.in_([BookingStatus.PENDING_HOLD, BookingStatus.PENDING_PAYMENT]),
+            Booking.expires_at <= func.clock_timestamp(),
         )
-        .values(status=BookingStatus.EXPIRED, updated_at=func.now())
+        .values(status=BookingStatus.EXPIRED, updated_at=func.clock_timestamp())
         .execution_options(synchronize_session=False)
     )
     result = await db.execute(stmt)

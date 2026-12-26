@@ -30,7 +30,7 @@ async def create_resource_pricing_rule(
     db: AsyncSession = Depends(get_db),
 ) -> PricingRuleResponse:
     """Owner endpoint creating a pricing rule for a resource under their facility."""
-    resource = await facility_service.get_resource(db, facility.id, rid)
+    resource = await facility_service.get_resource(db, facility.id, rid, include_inactive=True)
     return await pricing_service.create_pricing_rule(db, resource.id, data)
 
 
@@ -41,7 +41,7 @@ async def list_resource_pricing_rules(
     db: AsyncSession = Depends(get_db),
 ) -> List[PricingRuleResponse]:
     """Owner endpoint listing all pricing rules configured for a resource."""
-    resource = await facility_service.get_resource(db, facility.id, rid)
+    resource = await facility_service.get_resource(db, facility.id, rid, include_inactive=True)
     return await pricing_service.list_pricing_rules(db, resource.id)
 
 
@@ -54,7 +54,7 @@ async def update_resource_pricing_rule(
     db: AsyncSession = Depends(get_db),
 ) -> PricingRuleResponse:
     """Owner endpoint updating an existing pricing rule."""
-    resource = await facility_service.get_resource(db, facility.id, rid)
+    resource = await facility_service.get_resource(db, facility.id, rid, include_inactive=True)
     rule = await pricing_service.get_pricing_rule(db, resource.id, pid)
     return await pricing_service.update_pricing_rule(db, rule, data)
 
@@ -67,7 +67,7 @@ async def delete_resource_pricing_rule(
     db: AsyncSession = Depends(get_db),
 ) -> None:
     """Owner endpoint deleting a pricing rule."""
-    resource = await facility_service.get_resource(db, facility.id, rid)
+    resource = await facility_service.get_resource(db, facility.id, rid, include_inactive=True)
     rule = await pricing_service.get_pricing_rule(db, resource.id, pid)
     await pricing_service.delete_pricing_rule(db, rule)
 

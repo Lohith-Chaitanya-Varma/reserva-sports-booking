@@ -26,13 +26,10 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
             await session.close()
 
 
-async def get_current_user(
-    credentials: Optional[HTTPAuthorizationCredentials] = Security(security),
-    db: AsyncSession = Depends(get_db),
-) -> User:
-    """
-    Validates JWT Bearer access token and returns authenticated active user.
-    """
+def _decode_user_id_from_credentials(
+    credentials: Optional[HTTPAuthorizationCredentials],
+) -> uuid.UUID:
+    """Extracts and validates subject UUID from JWT Bearer credentials."""
     if not credentials:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -50,7 +47,7 @@ async def get_current_user(
                 detail="Token payload missing subject identifier.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        user_id = uuid.UUID(user_id_str)
+        return uuid.UUID(user_id_str)
     except (JWTError, ValueError):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -58,13 +55,54 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    stmt = select(User).where(User.id == user_id)
+
+async def get_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Security(security),
+    db: AsyncSession = Depends(get_db),
+) -> User:
+    """
+    Validates JWT Bearer access token and returns authenticated active user
+    with a shared row lock (FOR SHARE) held for the request transaction to serialize
+    safely against concurrent deactivation or PII pseudonymization.
+    """
+    user_id = _decode_user_id_from_credentials(credentials)
+
+    stmt = select(User).where(User.id == user_id).with_for_update(read=True)
     user = (await db.execute(stmt)).scalar_one_or_none()
     if not user or not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found or inactive.",
             headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return user
+
+
+async def require_admin_actor(
+    credentials: Optional[HTTPAuthorizationCredentials] = Security(security),
+) -> User:
+    """
+    Authenticates an active ADMIN actor inside an isolated, immediately closed
+    read session so zero User row locks are held before entering multi-user
+    admin services that enforce canonical ascending UUID lock ordering.
+    """
+    user_id = _decode_user_id_from_credentials(credentials)
+
+    async with async_session_factory() as auth_db:
+        stmt = select(User).where(User.id == user_id)
+        user = (await auth_db.execute(stmt)).scalar_one_or_none()
+
+    if not user or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found or inactive.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if user.role != UserRole.ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Operation requires {UserRole.ADMIN.value} privileges.",
         )
 
     return user

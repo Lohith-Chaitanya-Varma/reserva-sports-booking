@@ -7,11 +7,11 @@ Verifies:
 """
 import asyncio
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import AsyncGenerator, Dict, List
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token
@@ -165,8 +165,10 @@ async def test_concurrent_double_booking_race_condition(
     """
     fid, rid = await setup_facility_resource_pricing(owner_user)
 
-    target_start = "2026-07-20T14:00:00Z"
-    target_end = "2026-07-20T15:00:00Z"
+    db_now = (await db_session.execute(select(func.clock_timestamp()))).scalar_one()
+    future_day = (db_now.astimezone(timezone.utc) + timedelta(days=7)).date().isoformat()
+    target_start = f"{future_day}T14:00:00Z"
+    target_end = f"{future_day}T15:00:00Z"
 
     async def attempt_booking(customer: Dict) -> int:
         transport = ASGITransport(app=app)
@@ -227,8 +229,10 @@ async def test_concurrent_identical_idempotency_requests(
     primary_customer = customer_pool[0]
     shared_idem_key = f"key-shared-{uuid.uuid4().hex[:8]}"
 
-    target_start = "2026-07-20T16:00:00Z"
-    target_end = "2026-07-20T17:00:00Z"
+    db_now = (await db_session.execute(select(func.clock_timestamp()))).scalar_one()
+    future_day = (db_now.astimezone(timezone.utc) + timedelta(days=7)).date().isoformat()
+    target_start = f"{future_day}T16:00:00Z"
+    target_end = f"{future_day}T17:00:00Z"
 
     async def send_identical_request() -> tuple[int, str]:
         transport = ASGITransport(app=app)

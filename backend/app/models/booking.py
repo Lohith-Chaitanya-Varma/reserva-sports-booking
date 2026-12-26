@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from app.models.user import User
     from app.models.resource import Resource
     from app.models.idempotency import IdempotencyRegistry
+    from app.models.payment import Payment
 
 
 class Booking(Base):
@@ -28,7 +29,7 @@ class Booking(Base):
         Index(
             "idx_bookings_expires_at",
             "expires_at",
-            postgresql_where=sa.text("status = 'pending_hold'"),
+            postgresql_where=sa.text("status IN ('pending_hold', 'pending_payment')"),
         ),
     )
 
@@ -101,5 +102,12 @@ class Booking(Base):
         back_populates="booking",
         uselist=False,
         foreign_keys="IdempotencyRegistry.booking_id",
+    )
+    payment: Mapped[Optional["Payment"]] = relationship(
+        "Payment",
+        back_populates="booking",
+        uselist=False,
+        foreign_keys="Payment.booking_id",
+        passive_deletes=True,
     )
 

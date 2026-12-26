@@ -61,9 +61,14 @@ async def register_user(user_in: UserRegister, db: AsyncSession) -> User:
 
 async def authenticate_user(login_in: UserLogin, db: AsyncSession) -> User:
     """
-    Validates user credentials against stored bcrypt hash.
+    Validates user credentials against stored bcrypt hash while holding a shared
+    row lock (FOR SHARE) on the user row across login session creation.
     """
-    stmt = select(User).where(User.email == login_in.email)
+    stmt = (
+        select(User)
+        .where(User.email == login_in.email)
+        .with_for_update(read=True)
+    )
     user = (await db.execute(stmt)).scalar_one_or_none()
     if not user or not user.is_active:
         raise HTTPException(
@@ -133,7 +138,32 @@ async def rotate_refresh_token(
     token_hash = hash_token(refresh_plain)
     csrf_hash = hash_token(csrf_plain)
 
-    # 1. Acquire row lock
+    # 1. Resolve user_id without locking RefreshToken first, then acquire User FOR SHARE
+    #    before RefreshToken FOR UPDATE (strict global lock order: users -> refresh_tokens).
+    token_user_id = (
+        await db.execute(
+            select(RefreshToken.user_id).where(RefreshToken.token_hash == token_hash)
+        )
+    ).scalar_one_or_none()
+    if not token_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid refresh token.",
+        )
+
+    user_stmt = (
+        select(User)
+        .where(User.id == token_user_id)
+        .with_for_update(read=True)
+    )
+    user = (await db.execute(user_stmt)).scalar_one_or_none()
+    if not user or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User inactive.",
+        )
+
+    # 2. Acquire exclusive row lock on RefreshToken (multi-tab concurrency serializes here)
     stmt = (
         select(RefreshToken)
         .where(RefreshToken.token_hash == token_hash)
@@ -148,14 +178,14 @@ async def rotate_refresh_token(
             detail="Invalid refresh token.",
         )
 
-    # 2. CSRF double-submit verification
+    # 3. CSRF double-submit verification
     if token_record.csrf_token_hash != csrf_hash:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="CSRF token mismatch.",
         )
 
-    # 3. Expiration check
+    # 4. Expiration check
     # Ensure expires_at is timezone-aware
     expires_at = token_record.expires_at
     if expires_at.tzinfo is None:
@@ -167,7 +197,7 @@ async def rotate_refresh_token(
             detail="Refresh token expired.",
         )
 
-    # 4. Revocation & Concurrency Grace Period Check
+    # 5. Revocation & Concurrency Grace Period Check
     if token_record.revoked_at is not None:
         revoked_at = token_record.revoked_at
         if revoked_at.tzinfo is None:
@@ -192,16 +222,7 @@ async def rotate_refresh_token(
                     detail="Session terminated.",
                 )
 
-            # Retrieve user
-            user_stmt = select(User).where(User.id == active_head.user_id)
-            user = (await db.execute(user_stmt)).scalar_one_or_none()
-            if not user or not user.is_active:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="User inactive.",
-                )
-
-            # Return fresh access token but OMIT new refresh token cookies
+            # Return fresh access token using active user already verified under FOR SHARE
             new_access_token = create_access_token(
                 user.id, user.email, user.role.value
             )
@@ -223,15 +244,7 @@ async def rotate_refresh_token(
                 detail="Token family revoked due to reuse detection.",
             )
 
-    # 5. Normal rotation path
-    user_stmt = select(User).where(User.id == token_record.user_id)
-    user = (await db.execute(user_stmt)).scalar_one_or_none()
-    if not user or not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User inactive.",
-        )
-
+    # 6. Normal rotation path (user already verified active under FOR SHARE)
     new_refresh_plain = generate_refresh_token()
     new_csrf_plain = generate_csrf_token()
 

@@ -58,6 +58,28 @@ async def list_facilities(
     )
 
 
+@router.get("/mine", response_model=FacilityListResponse, status_code=status.HTTP_200_OK)
+async def list_my_facilities(
+    is_active: Optional[bool] = Query(None, description="Filter by facility active status"),
+    page: int = Query(1, ge=1, description="Page number"),
+    limit: int = Query(20, ge=1, le=100, description="Items per page"),
+    current_user: User = Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Owner endpoint listing all facilities owned by the authenticated user (including inactive)."""
+    items, total = await facility_service.list_owner_facilities(
+        db, current_user.id, is_active=is_active, page=page, limit=limit
+    )
+    pages = math.ceil(total / limit) if total > 0 else 1
+    return FacilityListResponse(
+        items=items,
+        total=total,
+        page=page,
+        limit=limit,
+        pages=pages,
+    )
+
+
 @router.get("/{id}", response_model=FacilityResponse, status_code=status.HTTP_200_OK)
 async def get_facility_details(
     id: uuid.UUID,
@@ -65,6 +87,14 @@ async def get_facility_details(
 ):
     """Public endpoint retrieving full facility details."""
     return await facility_service.get_facility(db, id)
+
+
+@router.get("/{id}/manage", response_model=FacilityResponse, status_code=status.HTTP_200_OK)
+async def get_facility_for_management(
+    facility: Facility = Depends(get_facility_for_owner),
+):
+    """Owner/Admin endpoint retrieving facility details regardless of active status."""
+    return facility
 
 
 @router.post("", response_model=FacilityResponse, status_code=status.HTTP_201_CREATED)
@@ -83,8 +113,17 @@ async def update_facility(
     facility: Facility = Depends(get_facility_for_owner),
     db: AsyncSession = Depends(get_db),
 ):
-    """Owner/Admin endpoint updating facility profile details."""
+    """Owner/Admin endpoint updating facility profile details or active status."""
     return await facility_service.update_facility(db, facility, data)
+
+
+@router.post("/{id}/activate", response_model=FacilityResponse, status_code=status.HTTP_200_OK)
+async def activate_facility(
+    facility: Facility = Depends(get_facility_for_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    """Owner/Admin endpoint reactivating an inactive facility without reactivating child resources."""
+    return await facility_service.reactivate_facility(db, facility)
 
 
 @router.delete("/{id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -109,6 +148,16 @@ async def list_facility_resources(
     return await facility_service.list_resources(db, id)
 
 
+@router.get("/{id}/resources/manage", response_model=List[ResourceResponse], status_code=status.HTTP_200_OK)
+async def list_facility_resources_for_management(
+    is_active: Optional[bool] = Query(None, description="Filter by resource active status"),
+    facility: Facility = Depends(get_facility_for_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    """Owner/Admin endpoint listing resources under an owned facility, including inactive resources."""
+    return await facility_service.list_resources_for_owner(db, facility.id, is_active=is_active)
+
+
 @router.post("/{id}/resources", response_model=ResourceResponse, status_code=status.HTTP_201_CREATED)
 async def create_facility_resource(
     data: ResourceCreate,
@@ -126,9 +175,20 @@ async def update_facility_resource(
     facility: Facility = Depends(get_facility_for_owner),
     db: AsyncSession = Depends(get_db),
 ):
-    """Owner endpoint updating a resource."""
-    resource = await facility_service.get_resource(db, facility.id, rid)
+    """Owner endpoint updating a resource (including reactivation)."""
+    resource = await facility_service.get_resource(db, facility.id, rid, include_inactive=True)
     return await facility_service.update_resource(db, resource, data)
+
+
+@router.post("/{id}/resources/{rid}/activate", response_model=ResourceResponse, status_code=status.HTTP_200_OK)
+async def activate_facility_resource(
+    rid: uuid.UUID,
+    facility: Facility = Depends(get_facility_for_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    """Owner/Admin endpoint reactivating an inactive resource under an owned facility."""
+    resource = await facility_service.get_resource(db, facility.id, rid, include_inactive=True)
+    return await facility_service.reactivate_resource(db, resource)
 
 
 @router.delete("/{id}/resources/{rid}", status_code=status.HTTP_204_NO_CONTENT)
@@ -155,6 +215,15 @@ async def get_operating_hours(
     return await facility_service.get_operating_hours(db, id)
 
 
+@router.get("/{id}/hours/manage", response_model=List[OperatingHoursResponse], status_code=status.HTTP_200_OK)
+async def get_operating_hours_for_management(
+    facility: Facility = Depends(get_facility_for_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    """Owner/Admin endpoint retrieving operating hours even when a facility is inactive."""
+    return await facility_service.get_operating_hours_for_owner(db, facility.id)
+
+
 @router.put("/{id}/hours", response_model=List[OperatingHoursResponse], status_code=status.HTTP_200_OK)
 async def set_operating_hours(
     data: OperatingHoursUpdate,
@@ -176,6 +245,15 @@ async def list_blackout_dates(
 ):
     """Public endpoint listing scheduled blackout dates for a facility."""
     return await facility_service.list_blackout_dates(db, id)
+
+
+@router.get("/{id}/blackouts/manage", response_model=List[BlackoutDateResponse], status_code=status.HTTP_200_OK)
+async def list_blackout_dates_for_management(
+    facility: Facility = Depends(get_facility_for_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    """Owner/Admin endpoint listing blackout dates even when a facility is inactive."""
+    return await facility_service.list_blackout_dates_for_owner(db, facility.id)
 
 
 @router.post("/{id}/blackouts", response_model=BlackoutDateResponse, status_code=status.HTTP_201_CREATED)

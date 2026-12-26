@@ -65,6 +65,14 @@ class FacilityUpdate(BaseModel):
     email: Optional[EmailStr] = None
     timezone: Optional[str] = Field(None, max_length=50)
     hold_duration_minutes: Optional[int] = Field(None, ge=5, le=60)
+    is_active: Optional[bool] = None
+
+    @field_validator("is_active")
+    @classmethod
+    def validate_is_active_not_null(cls, v: Optional[bool]) -> Optional[bool]:
+        if v is None:
+            raise ValueError("is_active cannot be null.")
+        return v
 
     @field_validator("timezone")
     @classmethod

@@ -4,7 +4,7 @@ Resource Pydantic v2 schemas adhering to RESERVA v2.11 Section 7.3.
 import uuid
 from datetime import datetime
 from typing import Optional
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ResourceBase(BaseModel):
@@ -25,6 +25,14 @@ class ResourceUpdate(BaseModel):
     description: Optional[str] = None
     capacity: Optional[int] = Field(None, gt=0)
     slot_duration_minutes: Optional[int] = Field(None, gt=0)
+    is_active: Optional[bool] = None
+
+    @field_validator("is_active")
+    @classmethod
+    def validate_is_active_not_null(cls, v: Optional[bool]) -> Optional[bool]:
+        if v is None:
+            raise ValueError("is_active cannot be null.")
+        return v
 
 
 class ResourceResponse(BaseModel):

@@ -7,7 +7,7 @@ import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from typing import List, Optional, Tuple
 from zoneinfo import ZoneInfo
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -204,8 +204,14 @@ async def get_resource_availability(
                     BookingStatus.CONFIRMED,
                 ]),
                 or_(
-                    Booking.status != BookingStatus.PENDING_HOLD,
-                    Booking.expires_at > func.now(),
+                    Booking.status == BookingStatus.CONFIRMED,
+                    and_(
+                        Booking.status.in_([
+                            BookingStatus.PENDING_HOLD,
+                            BookingStatus.PENDING_PAYMENT,
+                        ]),
+                        Booking.expires_at > func.clock_timestamp(),
+                    ),
                 ),
                 Booking.time_range.overlaps(query_range),
             )

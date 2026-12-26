@@ -2,19 +2,21 @@
 Live PostgreSQL Integration Tests for Availability & Pricing Engine (Milestone 3).
 Adheres to RESERVA v2.11 Section 10 and 11.
 """
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import AsyncGenerator, Dict
 import uuid
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token
 from app.db.session import async_session_factory
 from app.main import app
-from app.models.enums import UserRole
+from app.models.booking import Booking
+from app.models.enums import BookingStatus, UserRole
 from app.models.facility import Facility
 from app.models.operating_hours import OperatingHours
 from app.models.pricing_rule import PricingRule
@@ -451,4 +453,130 @@ async def test_pricing_rules_crud_and_tenant_isolation(
         await db_session.execute(text("DELETE FROM resources WHERE id = :rid"), {"rid": rid})
         await db_session.execute(text("DELETE FROM facilities WHERE id = :fid"), {"fid": fid})
         await db_session.commit()
+
+
+@pytest.mark.anyio
+async def test_availability_booking_blocking_by_status_and_expiration(
+    client: AsyncClient, owner_user: Dict, db_session: AsyncSession
+):
+    """
+    Verifies availability slot blocking rules against real PostgreSQL clock_timestamp():
+    - Active PENDING_HOLD blocks availability.
+    - Expired PENDING_HOLD does not block availability.
+    - Active PENDING_PAYMENT blocks availability.
+    - Expired PENDING_PAYMENT does not block availability (Defect 1.1).
+    - CONFIRMED bookings always block availability.
+    """
+    target_day = (datetime.now(timezone.utc) + timedelta(days=7)).date()
+    day_start = datetime(target_day.year, target_day.month, target_day.day, 8, 0, 0, tzinfo=timezone.utc)
+
+    f_res = await client.post(
+        "/api/v1/facilities",
+        json={"name": "Expiry Blocking Club", "sport_categories": ["tennis"], "timezone": "UTC"},
+        headers=owner_user["headers"],
+    )
+    assert f_res.status_code == 201
+    fid = f_res.json()["id"]
+
+    customer_id = uuid.uuid4()
+    customer = User(
+        id=customer_id,
+        email=f"avail_cust_{customer_id.hex[:8]}@reserva-test.com",
+        hashed_password="$2b$12$e80yqXw4HlEwZq0qM5i3E.j5a4c6P.W3I2mK1i7N9o1q2w3e4r5t6",
+        full_name="Availability Customer",
+        role=UserRole.CUSTOMER,
+        is_active=True,
+    )
+    db_session.add(customer)
+    await db_session.commit()
+
+    rid = None
+    try:
+        hours_res = await client.put(
+            f"/api/v1/facilities/{fid}/hours",
+            json={
+                "hours": [
+                    {
+                        "day_of_week": d,
+                        "is_closed": False,
+                        "is_24_hours": False,
+                        "open_time": "08:00:00",
+                        "close_time": "14:00:00",
+                    }
+                    for d in range(7)
+                ]
+            },
+            headers=owner_user["headers"],
+        )
+        assert hours_res.status_code == 200
+
+        r_res = await client.post(
+            f"/api/v1/facilities/{fid}/resources",
+            json={"name": "Court Expiry", "sport_type": "tennis", "slot_duration_minutes": 60},
+            headers=owner_user["headers"],
+        )
+        assert r_res.status_code == 201
+        rid = r_res.json()["id"]
+
+        p_res = await client.post(
+            f"/api/v1/facilities/{fid}/resources/{rid}/pricing-rules",
+            json={"name": "Standard Rate", "price_per_hour": 50.00, "priority": 0},
+            headers=owner_user["headers"],
+        )
+        assert p_res.status_code == 201
+
+        now_utc = datetime.now(timezone.utc)
+        resource_uuid = uuid.UUID(rid)
+
+        def make_booking(slot_offset_hours: int, status: BookingStatus, expires_at=None, confirmed_at=None) -> Booking:
+            s = day_start + timedelta(hours=slot_offset_hours)
+            e = s + timedelta(hours=1)
+            return Booking(
+                id=uuid.uuid4(),
+                customer_id=customer_id,
+                resource_id=resource_uuid,
+                time_range=Range(s, e, bounds="[)"),
+                status=status,
+                total_price=Decimal("50.00"),
+                idempotency_key=f"avail-key-{slot_offset_hours}-{uuid.uuid4().hex[:8]}",
+                request_hash="a" * 64,
+                expires_at=expires_at,
+                confirmed_at=confirmed_at,
+            )
+
+        db_session.add_all([
+            # 08:00-09:00: Active PENDING_HOLD -> blocked
+            make_booking(0, BookingStatus.PENDING_HOLD, expires_at=now_utc + timedelta(minutes=10)),
+            # 09:00-10:00: Expired PENDING_HOLD -> available
+            make_booking(1, BookingStatus.PENDING_HOLD, expires_at=now_utc - timedelta(minutes=5)),
+            # 10:00-11:00: Active PENDING_PAYMENT -> blocked
+            make_booking(2, BookingStatus.PENDING_PAYMENT, expires_at=now_utc + timedelta(minutes=10)),
+            # 11:00-12:00: Expired PENDING_PAYMENT -> available (Defect 1.1)
+            make_booking(3, BookingStatus.PENDING_PAYMENT, expires_at=now_utc - timedelta(minutes=5)),
+            # 12:00-13:00: CONFIRMED -> blocked
+            make_booking(4, BookingStatus.CONFIRMED, expires_at=None, confirmed_at=now_utc - timedelta(minutes=5)),
+            # 13:00-14:00: Unbooked control slot -> available
+        ])
+        await db_session.commit()
+
+        avail_res = await client.get(f"/api/v1/resources/{rid}/availability?date={target_day.isoformat()}")
+        assert avail_res.status_code == 200
+        returned_starts = {slot["start"] for slot in avail_res.json()["slots"]}
+
+        slot_iso = lambda h: (day_start + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        assert slot_iso(0) not in returned_starts  # Active PENDING_HOLD blocks
+        assert slot_iso(1) in returned_starts      # Expired PENDING_HOLD does not block
+        assert slot_iso(2) not in returned_starts  # Active PENDING_PAYMENT blocks
+        assert slot_iso(3) in returned_starts      # Expired PENDING_PAYMENT does not block
+        assert slot_iso(4) not in returned_starts  # CONFIRMED always blocks
+        assert slot_iso(5) in returned_starts      # Unbooked control slot available
+    finally:
+        await db_session.execute(text("DELETE FROM bookings WHERE resource_id IN (SELECT id FROM resources WHERE facility_id = :fid)"), {"fid": fid})
+        await db_session.execute(text("DELETE FROM pricing_rules WHERE resource_id IN (SELECT id FROM resources WHERE facility_id = :fid)"), {"fid": fid})
+        await db_session.execute(text("DELETE FROM resources WHERE facility_id = :fid"), {"fid": fid})
+        await db_session.execute(text("DELETE FROM operating_hours WHERE facility_id = :fid"), {"fid": fid})
+        await db_session.execute(text("DELETE FROM facilities WHERE id = :fid"), {"fid": fid})
+        await db_session.execute(text("DELETE FROM users WHERE id = :cid"), {"cid": customer_id})
+        await db_session.commit()
+
 

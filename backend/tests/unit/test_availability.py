@@ -3,16 +3,24 @@ Unit Tests for Availability Calculation Engine.
 Adheres to RESERVA v2.11 Section 11 and Milestone 3 Planning Report.
 """
 import uuid
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+import operator
 import pytest
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.sql import operators
+from sqlalchemy.sql.elements import BinaryExpression, BooleanClauseList, Grouping
+from sqlalchemy.sql.functions import Function as SQLFunction
 
+from app.models.booking import Booking
+from app.models.enums import BookingStatus
 from app.models.facility import Facility
 from app.models.operating_hours import OperatingHours
 from app.models.pricing_rule import PricingRule
 from app.models.resource import Resource
 from app.services.availability_service import (
     generate_available_slots,
+    get_resource_availability,
     validate_occupied_intervals,
 )
 
@@ -259,4 +267,134 @@ class TestBlackoutAndOccupiedIntervals:
 
         with pytest.raises(ValueError, match="must be strictly before end"):
             validate_occupied_intervals([(t0, t0)])
+
+
+class _FakeExecuteResult:
+    """Minimal AsyncSession execute result stub for non-DB unit tests."""
+
+    def __init__(self, scalar_val=None, scalars_list=None):
+        self._scalar_val = scalar_val
+        self._scalars_list = scalars_list if scalars_list is not None else []
+
+    def scalar_one_or_none(self):
+        return self._scalar_val
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return self._scalars_list
+
+
+class _CapturingFakeAsyncSession:
+    """AsyncSession test double that records SQLAlchemy statements without DB I/O."""
+
+    def __init__(self, results):
+        self._results = list(results)
+        self.executed_statements = []
+
+    async def execute(self, stmt):
+        self.executed_statements.append(stmt)
+        return self._results.pop(0)
+
+
+def _eval_booking_filter_expr(expr, status: BookingStatus, expires_at, clock_ts: datetime) -> bool:
+    """Evaluate SQLAlchemy status/expiration WHERE clauses captured from stmt_occupied."""
+    if isinstance(expr, Grouping):
+        return _eval_booking_filter_expr(expr.element, status, expires_at, clock_ts)
+
+    if isinstance(expr, BooleanClauseList):
+        # Skip the time_range && query_range clause when testing status/expiration filtering
+        sub_results = [
+            _eval_booking_filter_expr(clause, status, expires_at, clock_ts)
+            for clause in expr.clauses
+        ]
+        return all(sub_results) if expr.operator is operator.and_ else any(sub_results)
+
+    if isinstance(expr, BinaryExpression):
+        left_key = getattr(expr.left, "key", None)
+        if left_key in ("resource_id", "time_range"):
+            return True
+
+        if left_key == "status":
+            if expr.operator is operator.eq:
+                return status == expr.right.value
+            if expr.operator is operator.ne:
+                return status != expr.right.value
+            if expr.operator is operators.in_op:
+                vals = getattr(expr.right, "value", None)
+                if vals is None and hasattr(expr.right, "element"):
+                    vals = expr.right.element.value
+                if vals is not None:
+                    return status in set(vals)
+
+        if left_key == "expires_at" and expr.operator is operator.gt:
+            if not isinstance(expr.right, SQLFunction) or expr.right.name.lower() != "clock_timestamp":
+                raise AssertionError(
+                    f"Expected clock_timestamp() in expires_at comparison, got {expr.right!r}"
+                )
+            if expires_at is None:
+                return False
+            return expires_at > clock_ts
+
+    raise AssertionError(f"Unexpected SQLAlchemy filter expression in stmt_occupied: {expr!r}")
+
+
+class TestAvailabilityOccupiedBookingQuery:
+    """Unit tests verifying Defect 1.1 query semantics and index metadata without DB access."""
+
+    @pytest.mark.anyio
+    async def test_occupied_query_uses_clock_timestamp_and_blocks_expected_statuses(
+        self, test_facility, test_resource, base_pricing_rule
+    ):
+        test_facility.timezone = "UTC"
+        target_date = date(2026, 12, 15)  # Tuesday (weekday=1)
+        op_hours = OperatingHours(
+            id=uuid.uuid4(),
+            facility_id=test_facility.id,
+            day_of_week=target_date.weekday(),
+            is_closed=False,
+            is_24_hours=False,
+            open_time=time(8, 0, 0),
+            close_time=time(13, 0, 0),
+        )
+        fake_db = _CapturingFakeAsyncSession([
+            _FakeExecuteResult(scalar_val=test_resource),
+            _FakeExecuteResult(scalar_val=test_facility),
+            _FakeExecuteResult(scalar_val=op_hours),
+            _FakeExecuteResult(scalars_list=[]),
+            _FakeExecuteResult(scalars_list=[base_pricing_rule]),
+            _FakeExecuteResult(scalars_list=[]),
+        ])
+
+        await get_resource_availability(fake_db, test_resource.id, target_date)
+
+        # Statement #6 (index 5) is stmt_occupied
+        stmt_occupied = fake_db.executed_statements[5]
+        compiled_sql = str(stmt_occupied.compile(dialect=postgresql.dialect())).lower()
+        assert "clock_timestamp()" in compiled_sql
+        assert "now()" not in compiled_sql
+
+        now = datetime(2026, 12, 15, 7, 30, 0, tzinfo=timezone.utc)
+        future_exp = now + timedelta(minutes=10)
+        past_exp = now - timedelta(minutes=5)
+
+        where_expr = stmt_occupied.whereclause
+        assert _eval_booking_filter_expr(where_expr, BookingStatus.PENDING_HOLD, future_exp, now) is True
+        assert _eval_booking_filter_expr(where_expr, BookingStatus.PENDING_HOLD, past_exp, now) is False
+        assert _eval_booking_filter_expr(where_expr, BookingStatus.PENDING_PAYMENT, future_exp, now) is True
+        assert _eval_booking_filter_expr(where_expr, BookingStatus.PENDING_PAYMENT, past_exp, now) is False
+        assert _eval_booking_filter_expr(where_expr, BookingStatus.CONFIRMED, None, now) is True
+        assert _eval_booking_filter_expr(where_expr, BookingStatus.EXPIRED, future_exp, now) is False
+        assert _eval_booking_filter_expr(where_expr, BookingStatus.CANCELLED, future_exp, now) is False
+        assert _eval_booking_filter_expr(where_expr, BookingStatus.PAYMENT_FAILED, future_exp, now) is False
+
+    def test_booking_expires_at_partial_index_includes_pending_payment(self):
+        expires_idx = next(
+            idx for idx in Booking.__table__.indexes if idx.name == "idx_bookings_expires_at"
+        )
+        where_sql = str(expires_idx.dialect_options["postgresql"]["where"]).lower()
+        assert "pending_hold" in where_sql
+        assert "pending_payment" in where_sql
+
 
